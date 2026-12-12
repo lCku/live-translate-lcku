@@ -1,26 +1,41 @@
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { EndSensitivity, GoogleGenAI, Modality } from '@google/genai';
 import { createTranslator } from './translator.js';
 import { startOverlayServer } from './overlay.js';
-import { LOST_ARK_VOCABULARY } from './glossary.js';
+import { getVocabularyForPreset, normalizeVocabPreset } from './glossary.js';
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const AUDIO_MODE = (process.env.AUDIO_MODE || 'wasapi').trim().toLowerCase() === 'dshow' ? 'dshow' : 'wasapi';
+const WASAPI_DEVICE_ID = (process.env.WASAPI_DEVICE_ID || '').trim();
 const AUDIO_DEVICE = (process.env.AUDIO_DEVICE || 'CABLE Output (VB-Audio Virtual Cable)').trim();
 const TRANSCRIBE_MODEL = (process.env.GEMINI_TRANSCRIBE_MODEL || 'gemini-transcribe-live-1').trim();
-const SOURCE_LANG = (process.env.SOURCE_LANG || 'ko-KR').trim() || 'ko-KR';
-const CUSTOM_VOCAB_PRESET = (process.env.CUSTOM_VOCAB_PRESET || 'lostark').trim().toLowerCase();
 const TUNNEL_SSH_HOST = (process.env.TUNNEL_SSH_HOST || '').trim();
-const BATCH_WINDOW_MS = Math.max(500, Number(process.env.BATCH_WINDOW_MS) || 2400);
-const FLUSH_CHAR_THRESHOLD = 140;
-const MIN_TRANSLATE_INTERVAL_MS = Math.max(1500, Number(process.env.MIN_TRANSLATE_INTERVAL_MS) || 2800);
+
+const BATCH_WINDOW_MS = Math.max(100, Number(process.env.BATCH_WINDOW_MS) || 1500);
+const MIN_TRANSLATE_INTERVAL_MS = Math.max(1500, Number(process.env.MIN_TRANSLATE_INTERVAL_MS) || 2200);
+const DRAFT_INTERVAL_MS = Math.max(600, Number(process.env.DRAFT_INTERVAL_MS) || 1000);
+const DEBUG_LATENCY = String(process.env.DEBUG_LATENCY || 'false').trim().toLowerCase() === 'true';
+
+const FLUSH_CHAR_THRESHOLD = 70;
 const OVERLAY_PORT = Number(process.env.OVERLAY_PORT) || 3845;
 const PCM_CHUNK_BYTES = 3200; // 100 ms de audio PCM 16kHz mono 16-bit
+const DRAFT_PAUSE_ON_429_MS = 15_000;
 
 const SSH_HOST_REGEX = /^[a-zA-Z0-9._@-]{1,64}$/;
+
+const runtimeConfig = {
+  sourceLang: (process.env.SOURCE_LANG || 'ko-KR').trim() || 'ko-KR',
+  sourceLangName: (process.env.SOURCE_LANG_NAME || 'Korean').trim() || 'Korean',
+  targetLangName: (process.env.TARGET_LANG_NAME || 'español').trim() || 'español',
+  customVocabPreset: normalizeVocabPreset(process.env.CUSTOM_VOCAB_PRESET ?? 'none'),
+  liveDraft: String(process.env.LIVE_DRAFT || 'false').trim().toLowerCase() === 'true',
+  translateContext: (process.env.TRANSLATE_CONTEXT || 'livestream o contenido multimedia').trim()
+};
 
 let ai = null;
 let translator = null;
@@ -32,9 +47,19 @@ let liveSession = null;
 let latestResumptionHandle = null;
 let shuttingDown = false;
 let reconnecting = false;
+let reloadingSession = false;
 
-const SENTENCE_END_AT_END_MIN_CHARS = 45;
-const FORCE_SPLIT_MIN_CHARS = 130;
+const SENTENCE_END_AT_END_MIN_CHARS = 18;
+const FORCE_SPLIT_MIN_CHARS = 65;
+
+const LATENCY_LOG_PATH = path.resolve(process.cwd(), 'latency-log.txt');
+let lastInterimLogAt = 0;
+
+function logLatency(tag, detail = '') {
+  if (!DEBUG_LATENCY) return;
+  const line = `${new Date().toISOString()} [${tag}]${detail ? ` ${detail}` : ''}\n`;
+  fs.appendFile(LATENCY_LOG_PATH, line, () => {});
+}
 
 function normalizeText(text) {
   return String(text || '').replace(/\s+/g, ' ').trim();
@@ -119,7 +144,6 @@ export function consumeRemainingFinal(finalText, committedInterimText = '') {
     return normalizedFinal.slice(exactIdx + committed.length).trim();
   }
 
-  // Buscar solapamiento sufijo(committed) == prefijo(final)
   const maxOverlap = Math.min(committed.length, normalizedFinal.length);
   for (let len = maxOverlap; len >= 6; len -= 1) {
     if (normalizedFinal.startsWith(committed.slice(-len))) {
@@ -127,7 +151,6 @@ export function consumeRemainingFinal(finalText, committedInterimText = '') {
     }
   }
 
-  // Si ASR ajustó puntuación previa, localizar ancla del final de committed dentro de finalText
   const anchorLen = Math.min(24, committed.length);
   if (anchorLen >= 8) {
     const anchor = committed.slice(-anchorLen);
@@ -148,6 +171,15 @@ export function createInterimTracker() {
       const res = extractReadyInterimSentences(interimText, committedInterimText);
       committedInterimText = res.committedInterimText;
       return res.readyPart;
+    },
+    getUncommittedTail(interimText) {
+      const normalized = normalizeText(interimText);
+      if (!normalized) return '';
+      if (!committedInterimText) return normalized;
+      if (normalized.startsWith(committedInterimText)) {
+        return normalized.slice(committedInterimText.length).trim();
+      }
+      return normalized;
     },
     consumeFinal(finalText) {
       const remaining = consumeRemainingFinal(finalText, committedInterimText);
@@ -171,6 +203,67 @@ let flushTimer = null;
 let translationChain = Promise.resolve();
 let lastTranslateAt = 0;
 let cooldownUntil = 0;
+
+// Estado aislado para LIVE_DRAFT (no frena subtítulos finales)
+let draftGeneration = 0;
+let draftPausedUntil = 0;
+let draftInFlight = false;
+let lastDraftAt = 0;
+let lastDraftBroadcastAt = 0;
+let lastDraftSourceSent = '';
+let lastDraftTranslated = '';
+
+function resetDraftState(clearOverlay = false) {
+  draftGeneration += 1;
+  lastDraftSourceSent = '';
+  lastDraftTranslated = '';
+  if (clearOverlay) {
+    overlay?.broadcastDraft({ ko: '', es: '' });
+  }
+}
+
+function handleLiveDraftInterim(interimText) {
+  if (!runtimeConfig.liveDraft) return;
+  const tail = interimTracker.getUncommittedTail(interimText);
+  if (!tail || tail.length < 4) return;
+
+  const now = Date.now();
+  if (now - lastDraftBroadcastAt >= 200) {
+    lastDraftBroadcastAt = now;
+    overlay?.broadcastDraft({ ko: tail, es: lastDraftTranslated });
+  }
+
+  if (draftInFlight || now < draftPausedUntil) return;
+  if (now - lastDraftAt < DRAFT_INTERVAL_MS) return;
+  if (tail.length < 8 || tail === lastDraftSourceSent) return;
+
+  const currentGen = draftGeneration;
+  draftInFlight = true;
+  lastDraftAt = now;
+  lastDraftSourceSent = tail;
+  const t0 = Date.now();
+
+  translator
+    .translateDraft(tail)
+    .then((draftEs) => {
+      if (currentGen !== draftGeneration || !runtimeConfig.liveDraft) return;
+      if (!draftEs) return;
+      lastDraftTranslated = draftEs;
+      logLatency('DRAFT', `took=${Date.now() - t0}ms chars=${tail.length}`);
+      overlay?.broadcastDraft({ ko: tail, es: draftEs });
+    })
+    .catch((err) => {
+      const msg = err?.message || String(err);
+      if (/429|rate.?limit/i.test(msg)) {
+        draftPausedUntil = Date.now() + DRAFT_PAUSE_ON_429_MS;
+        logLatency('DRAFT_RATE_LIMITED', `pause=${DRAFT_PAUSE_ON_429_MS}ms`);
+        console.warn('[DRAFT] Rate limit 429: pausando borradores 15s (subtítulos finales activos).');
+      }
+    })
+    .finally(() => {
+      draftInFlight = false;
+    });
+}
 
 function isLocalPortOpen(port, timeoutMs = 350) {
   return new Promise((resolve) => {
@@ -326,12 +419,18 @@ function flushPending() {
       }
 
       lastTranslateAt = Date.now();
+      const t0 = Date.now();
+      logLatency('TRANSLATE_START', `chars=${combinedKo.length}`);
       const es = await translator.translate(combinedKo);
+      logLatency('TRANSLATE_DONE', `took=${Date.now() - t0}ms`);
       if (!es) return;
+
+      resetDraftState(false);
       process.stdout.write('\r\x1b[K');
       console.log(`[KO] ${combinedKo}`);
       console.log(`[ES] ${es}\n`);
       overlay?.broadcastSubtitle({ ko: combinedKo, es });
+      logLatency('SENT_TO_OVERLAY', `chars=${es.length}`);
     })
     .catch((err) => {
       const msg = err?.message || String(err);
@@ -355,6 +454,7 @@ function handleFinalTranscript(text) {
   const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
   if (!cleaned) return;
 
+  resetDraftState(false);
   pendingFragments.push(cleaned);
   const totalLen = pendingFragments.reduce((sum, part) => sum + part.length, 0);
 
@@ -369,12 +469,13 @@ async function connectLiveTranscription() {
   if (shuttingDown) return;
   interimTracker.reset();
 
-  console.log(`[LIVE] Conectando a ${TRANSCRIBE_MODEL} (${SOURCE_LANG})...`);
+  const vocab = getVocabularyForPreset(runtimeConfig.customVocabPreset);
+  console.log(`[LIVE] Conectando a ${TRANSCRIBE_MODEL} (${runtimeConfig.sourceLang}, vocab=${runtimeConfig.customVocabPreset}:${vocab.length})...`);
   overlay?.broadcastStatus('Conectando transcripción en vivo...');
 
   const inputAudioTranscription = {
-    languageCodes: [SOURCE_LANG],
-    ...(CUSTOM_VOCAB_PRESET === 'lostark' ? { customVocabulary: LOST_ARK_VOCABULARY } : {}),
+    languageCodes: [runtimeConfig.sourceLang],
+    ...(vocab.length > 0 ? { customVocabulary: vocab } : {}),
   };
 
   liveSession = await ai.live.connect({
@@ -409,20 +510,30 @@ async function connectLiveTranscription() {
         }
         const interim = msg?.serverContent?.interimInputTranscription?.text;
         if (interim) {
+          const now = Date.now();
+          if (now - lastInterimLogAt >= 1000) {
+            lastInterimLogAt = now;
+            logLatency('INTERIM', `chars=${interim.length}`);
+          }
           process.stdout.write('\r\x1b[K[KO-LIVE] ' + interim.slice(-60));
           const readyPart = interimTracker.pushInterim(interim);
           if (readyPart) {
             process.stdout.write('\r\x1b[K');
             console.log('[KO-STREAM]', readyPart);
+            logLatency('READY_STREAM', `chars=${readyPart.length}`);
             handleFinalTranscript(readyPart);
+          } else {
+            handleLiveDraftInterim(interim);
           }
         }
         const finalText = msg?.serverContent?.inputTranscription?.text;
         if (finalText) {
           const remaining = interimTracker.consumeFinal(finalText);
+          resetDraftState(false);
           if (remaining) {
             process.stdout.write('\r\x1b[K');
             console.log('[KO-FINAL]', remaining);
+            logLatency('READY_FINAL', `chars=${remaining.length}`);
             handleFinalTranscript(remaining);
           }
         }
@@ -433,7 +544,7 @@ async function connectLiveTranscription() {
       onclose: () => {
         liveSession = null;
         interimTracker.reset();
-        if (shuttingDown || reconnecting) return;
+        if (shuttingDown || reconnecting || reloadingSession) return;
         reconnecting = true;
         console.warn('[LIVE] Sesión cerrada. Reconectando en 2s...');
         overlay?.broadcastStatus('Reconectando transcripción...');
@@ -448,26 +559,132 @@ async function connectLiveTranscription() {
   });
 }
 
-function startAudioCapture() {
-  const args = [
-    '-hide_banner',
-    '-loglevel',
-    'warning',
-    '-f',
-    'dshow',
-    '-i',
-    `audio=${AUDIO_DEVICE}`,
-    '-ac',
-    '1',
-    '-ar',
-    '16000',
-    '-f',
-    's16le',
-    'pipe:1'
-  ];
+function getSafeRuntimeConfig() {
+  return {
+    audioMode: AUDIO_MODE,
+    sourceLang: runtimeConfig.sourceLang,
+    sourceLangName: runtimeConfig.sourceLangName,
+    targetLangName: runtimeConfig.targetLangName,
+    customVocabPreset: runtimeConfig.customVocabPreset,
+    liveDraft: runtimeConfig.liveDraft
+  };
+}
 
-  console.log(`[AUDIO] Capturando dispositivo DirectShow: "${AUDIO_DEVICE}"`);
-  ffmpegProc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+async function applyRuntimeConfig(patch) {
+  const prevSourceLang = runtimeConfig.sourceLang;
+  const prevPreset = runtimeConfig.customVocabPreset;
+  const prevDraft = runtimeConfig.liveDraft;
+
+  Object.assign(runtimeConfig, patch);
+
+  translator.reconfigure({
+    sourceLangName: runtimeConfig.sourceLangName,
+    targetLangName: runtimeConfig.targetLangName,
+    customVocabPreset: runtimeConfig.customVocabPreset,
+    translateContext: runtimeConfig.translateContext
+  });
+
+  if (prevDraft && !runtimeConfig.liveDraft) {
+    resetDraftState(true);
+  }
+
+  const needsLiveReconnect =
+    prevSourceLang !== runtimeConfig.sourceLang ||
+    prevPreset !== runtimeConfig.customVocabPreset;
+
+  if (needsLiveReconnect && ai && !shuttingDown) {
+    reloadingSession = true;
+    latestResumptionHandle = null;
+    if (liveSession && typeof liveSession.close === 'function') {
+      try {
+        liveSession.close();
+      } catch (_) {}
+      liveSession = null;
+    }
+    try {
+      await connectLiveTranscription();
+    } finally {
+      reloadingSession = false;
+    }
+  }
+
+  console.log(
+    `[CFG] Actualizado -> ${runtimeConfig.sourceLang} (${runtimeConfig.sourceLangName}) -> ${runtimeConfig.targetLangName} | VOCAB=${runtimeConfig.customVocabPreset} | LIVE_DRAFT=${runtimeConfig.liveDraft}`
+  );
+  return getSafeRuntimeConfig();
+}
+
+export function resolveAudioCaptureCommand({
+  audioMode = AUDIO_MODE,
+  wasapiDeviceId = WASAPI_DEVICE_ID,
+  audioDevice = AUDIO_DEVICE,
+  baseDir = process.cwd(),
+  exeExists
+} = {}) {
+  const mode = String(audioMode || 'wasapi').trim().toLowerCase() === 'dshow' ? 'dshow' : 'wasapi';
+
+  if (mode === 'dshow') {
+    return {
+      command: 'ffmpeg',
+      args: [
+        '-hide_banner',
+        '-loglevel',
+        'warning',
+        '-f',
+        'dshow',
+        '-i',
+        `audio=${audioDevice}`,
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-f',
+        's16le',
+        'pipe:1'
+      ],
+      label: `DirectShow ("${audioDevice}")`,
+      logPrefix: '[FFMPEG]'
+    };
+  }
+
+  const exePath = path.join(baseDir, 'native', 'WasapiCapture', 'bin', 'Release', 'net8.0-windows', 'WasapiCapture.exe');
+  const hasExe = typeof exeExists === 'boolean' ? exeExists : fs.existsSync(exePath);
+  const cleanDeviceId = String(wasapiDeviceId || '').trim();
+
+  if (hasExe) {
+    return {
+      command: exePath,
+      args: cleanDeviceId ? ['--device', cleanDeviceId] : [],
+      label: 'WASAPI Loopback (Windows)',
+      logPrefix: '[WASAPI]'
+    };
+  }
+
+  return {
+    command: 'dotnet',
+    args: [
+      'run',
+      '--project',
+      path.join(baseDir, 'native', 'WasapiCapture'),
+      '-c',
+      'Release',
+      ...(cleanDeviceId ? ['--', '--device', cleanDeviceId] : [])
+    ],
+    label: 'WASAPI Loopback (dotnet run)',
+    logPrefix: '[WASAPI]'
+  };
+}
+
+function startAudioCapture() {
+  const capture = resolveAudioCaptureCommand({
+    audioMode: AUDIO_MODE,
+    wasapiDeviceId: WASAPI_DEVICE_ID,
+    audioDevice: AUDIO_DEVICE,
+    baseDir: process.cwd()
+  });
+
+  console.log(`[AUDIO] Capturando: ${capture.label}`);
+  ffmpegProc = spawn(capture.command, capture.args, { stdio: ['ignore', 'pipe', 'pipe'] });
 
   let pcmBuffer = Buffer.alloc(0);
 
@@ -494,12 +711,12 @@ function startAudioCapture() {
 
   ffmpegProc.stderr.on('data', (data) => {
     const line = data.toString('utf8').trim();
-    if (line) console.error(`[FFMPEG] ${line}`);
+    if (line) console.error(`${capture.logPrefix} ${line}`);
   });
 
   ffmpegProc.on('exit', (code) => {
     if (!shuttingDown) {
-      console.error(`[FFMPEG] Proceso finalizado inesperadamente (código ${code}).`);
+      console.error(`${capture.logPrefix} Proceso finalizado inesperadamente (código ${code}).`);
       shutdown(1);
     }
   });
@@ -540,16 +757,29 @@ async function main() {
     apiKey: GEMINI_API_KEY,
     httpOptions: { apiVersion: 'v1beta' },
   });
-  translator = createTranslator();
+  translator = createTranslator({
+    sourceLangName: runtimeConfig.sourceLangName,
+    targetLangName: runtimeConfig.targetLangName,
+    customVocabPreset: runtimeConfig.customVocabPreset,
+    translateContext: runtimeConfig.translateContext
+  });
 
   process.on('SIGINT', () => shutdown(0));
   process.on('SIGTERM', () => shutdown(0));
 
-  console.log('[SYS] Iniciando Live Translate...');
-  overlay = await startOverlayServer({ port: OVERLAY_PORT });
+  console.log('[SYS] Iniciando Live Translate V3...');
+  overlay = await startOverlayServer({
+    port: OVERLAY_PORT,
+    getConfig: getSafeRuntimeConfig,
+    onConfigUpdate: applyRuntimeConfig
+  });
   console.log(`[OBS] Overlay listo en ${overlay.url} (127.0.0.1)`);
   console.log(
-    `[CFG] Traductor=${translator.provider} (${translator.model}) | SOURCE_LANG=${SOURCE_LANG} | VOCAB=${CUSTOM_VOCAB_PRESET} | BATCH_WINDOW_MS=${BATCH_WINDOW_MS} | FLUSH_CHAR_THRESHOLD=${FLUSH_CHAR_THRESHOLD}`
+    `[CFG] Traductor=${translator.provider} (${translator.model}) | SOURCE_LANG=${runtimeConfig.sourceLang} | VOCAB=${runtimeConfig.customVocabPreset} | BATCH_WINDOW_MS=${BATCH_WINDOW_MS} | MIN_INTERVAL=${MIN_TRANSLATE_INTERVAL_MS} | LIVE_DRAFT=${runtimeConfig.liveDraft} | DEBUG_LATENCY=${DEBUG_LATENCY}`
+  );
+  logLatency(
+    'STARTUP',
+    `batch=${BATCH_WINDOW_MS} minInterval=${MIN_TRANSLATE_INTERVAL_MS} liveDraft=${runtimeConfig.liveDraft} preset=${runtimeConfig.customVocabPreset}`
   );
 
   await ensureSshTunnel();

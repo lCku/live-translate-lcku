@@ -1,0 +1,123 @@
+<Window x:Class="LiveTranslateApp.OverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Live Translate Overlay"
+        Width="920"
+        Height="210"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize">
+    <Border x:Name="RootBorder"
+            BorderThickness="0"
+            BorderBrush="#6038BDF8"
+            Background="Transparent"
+            CornerRadius="12"
+            Padding="14,10"
+            MouseLeftButtonDown="RootBorder_MouseLeftButtonDown">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Barra visible solo cuando se desbloquea para mover -->
+            <Border x:Name="DragPill"
+                    Grid.Row="0"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Center"
+                    Background="#CC0F172A"
+                    BorderBrush="#8838BDF8"
+                    BorderThickness="1"
+                    CornerRadius="999"
+                    Padding="12,4"
+                    Margin="0,0,0,6">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="Arrastra esta caja para ubicar los subtítulos"
+                               Foreground="#E2E8F0"
+                               FontSize="12"
+                               VerticalAlignment="Center"
+                               Margin="0,0,10,0"/>
+                    <Button x:Name="LockHereBtn"
+                            Content="Bloquear Clics"
+                            Click="LockHereBtn_Click"
+                            Background="#0284C7"
+                            Foreground="White"
+                            BorderThickness="0"
+                            Padding="8,2"
+                            FontSize="11"
+                            FontWeight="SemiBold"
+                            Cursor="Hand"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Zona inferior de subtítulos -->
+            <StackPanel Grid.Row="1"
+                        VerticalAlignment="Bottom"
+                        HorizontalAlignment="Center"
+                        MaxWidth="880">
+                <Border x:Name="StatusPill"
+                        HorizontalAlignment="Right"
+                        Background="#990F172A"
+                        CornerRadius="999"
+                        Padding="10,3"
+                        Margin="0,0,0,6"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="StatusText"
+                               Text="Iniciando..."
+                               Foreground="#E2E8F0"
+                               FontSize="11"/>
+                </Border>
+
+                <Border x:Name="CaptionBox"
+                        CornerRadius="10"
+                        Padding="16,8"
+                        Background="#94080C16"
+                        Visibility="Collapsed">
+                    <StackPanel>
+                        <TextBlock x:Name="FinalEsText"
+                                   Text=""
+                                   TextWrapping="Wrap"
+                                   TextAlignment="Center"
+                                   FontWeight="Bold"
+                                   FontSize="24"
+                                   Foreground="White">
+                            <TextBlock.Effect>
+                                <DropShadowEffect Color="Black" BlurRadius="5" ShadowDepth="2" Opacity="0.98"/>
+                            </TextBlock.Effect>
+                        </TextBlock>
+                        <TextBlock x:Name="FinalKoText"
+                                   Text=""
+                                   TextWrapping="Wrap"
+                                   TextAlignment="Center"
+                                   FontWeight="SemiBold"
+                                   FontSize="15"
+                                   Foreground="#E2E8F0"
+                                   Margin="0,4,0,0"
+                                   Visibility="Collapsed">
+                            <TextBlock.Effect>
+                                <DropShadowEffect Color="Black" BlurRadius="4" ShadowDepth="1" Opacity="0.95"/>
+                            </TextBlock.Effect>
+                        </TextBlock>
+                        <TextBlock x:Name="DraftText"
+                                   Text=""
+                                   TextWrapping="Wrap"
+                                   TextAlignment="Center"
+                                   FontStyle="Italic"
+                                   FontWeight="SemiBold"
+                                   FontSize="19"
+                                   Foreground="#CBD5E1"
+                                   Margin="0,5,0,0"
+                                   Visibility="Collapsed">
+                            <TextBlock.Effect>
+                                <DropShadowEffect Color="Black" BlurRadius="4" ShadowDepth="1" Opacity="0.95"/>
+                            </TextBlock.Effect>
+                        </TextBlock>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>

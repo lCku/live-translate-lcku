@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { formatGlossaryForPrompt } from './glossary.js';
+import { formatGlossaryForPrompt, normalizeVocabPreset } from './glossary.js';
 
 const MAX_CONTEXT_ITEMS = 6;
 const REQUEST_TIMEOUT_MS = 15000;
@@ -68,7 +68,8 @@ function isRetryableOpenAiError(err) {
 }
 
 function buildSystemPrompt({ sourceLangName, targetLangName, translateContext, customVocabPreset }) {
-  const isLostArk = customVocabPreset === 'lostark';
+  const preset = normalizeVocabPreset(customVocabPreset);
+  const isLostArk = preset === 'lostark' || preset === 'loaon';
   const lines = [
     `Eres un traductor simultáneo experto (${sourceLangName} -> ${targetLangName} natural y conciso) para subtítulos en vivo de ${translateContext}.`,
     'Reglas estrictas:',
@@ -79,11 +80,23 @@ function buildSystemPrompt({ sourceLangName, targetLangName, translateContext, c
   if (isLostArk) {
     lines.push(
       '3. Conserva términos estándar de videojuegos y respeta siempre el glosario oficial/comunitario de Lost Ark:',
-      formatGlossaryForPrompt()
+      formatGlossaryForPrompt(preset, targetLangName)
     );
   } else {
     lines.push(
       '3. Conserva nombres propios, marcas y términos técnicos ampliamente reconocidos cuando suenen más naturales así.'
+    );
+  }
+
+  if (preset === 'loaon') {
+    const isEnglish = /english|ingl[eé]s/i.test(String(targetLangName || ''));
+    lines.push(
+      '4. Contexto de evento LOA ON / Showcase oficial: el orador principal presenta hoja de ruta, actualizaciones y responde preguntas (Q&A). Mantén cifras, fechas, niveles de objeto y recompensas exactos, y anuncia novedades de forma directa.'
+    );
+    lines.push(
+      isEnglish
+        ? '5. Translate 모험가님들 naturally as "Adventurers".'
+        : '5. Traduce 모험가님들 naturalmente como "Aventureros".'
     );
   }
 
@@ -115,17 +128,17 @@ export function createTranslator(config = {}) {
     throw new Error(`TRANSLATOR_PROVIDER inválido: "${provider}". Usa "gemini" o "openai_compatible".`);
   }
 
-  const targetLangName = String(config.targetLangName || process.env.TARGET_LANG_NAME || 'español').trim() || 'español';
-  const sourceLangName =
+  let targetLangName = String(config.targetLangName || process.env.TARGET_LANG_NAME || 'español').trim() || 'español';
+  let sourceLangName =
     String(config.sourceLangName || process.env.SOURCE_LANG_NAME || 'idioma original').trim() || 'idioma original';
-  const translateContext =
+  let translateContext =
     String(config.translateContext || process.env.TRANSLATE_CONTEXT || 'livestream o contenido multimedia').trim() ||
     'livestream o contenido multimedia';
-  const customVocabPreset = String(config.customVocabPreset || process.env.CUSTOM_VOCAB_PRESET || 'lostark')
-    .trim()
-    .toLowerCase();
+  let customVocabPreset = normalizeVocabPreset(
+    config.customVocabPreset ?? process.env.CUSTOM_VOCAB_PRESET ?? 'none'
+  );
 
-  const systemPrompt = buildSystemPrompt({
+  let systemPrompt = buildSystemPrompt({
     sourceLangName,
     targetLangName,
     translateContext,
@@ -190,8 +203,8 @@ export function createTranslator(config = {}) {
   let discoveredModels = [];
   let lastGeminiFallbackLogAt = 0;
 
-  function buildUserPrompt(sourceText) {
-    if (contextHistory.length === 0) {
+  function buildUserPrompt(sourceText, includeHistory = true) {
+    if (!includeHistory || contextHistory.length === 0) {
       return `Traduce a ${targetLangName} el siguiente fragmento hablado (${sourceLangName}):\n${sourceText}`;
     }
     const recent = contextHistory
@@ -346,7 +359,7 @@ export function createTranslator(config = {}) {
     const cleaned = String(sourceText || '').replace(/\s+/g, ' ').trim();
     if (!cleaned) return '';
 
-    const userPrompt = buildUserPrompt(cleaned);
+    const userPrompt = buildUserPrompt(cleaned, true);
     const translated =
       provider === 'gemini'
         ? await translateWithGemini(userPrompt)
@@ -361,9 +374,46 @@ export function createTranslator(config = {}) {
     return translated;
   }
 
+  // Borrador en vivo: NO ensucia contextHistory y NO gasta fallbacks ni Gemini fallback si recibe 429.
+  async function translateDraft(sourceText) {
+    const cleaned = String(sourceText || '').replace(/\s+/g, ' ').trim();
+    if (!cleaned) return '';
+
+    const userPrompt = buildUserPrompt(cleaned, true);
+    if (provider === 'gemini') {
+      return await translateWithGemini(userPrompt);
+    }
+    return await translateWithOpenAiCompatible(userPrompt, openaiModel);
+  }
+
+  function reconfigure(next = {}) {
+    if (typeof next.targetLangName === 'string' && next.targetLangName.trim()) {
+      targetLangName = next.targetLangName.trim();
+    }
+    if (typeof next.sourceLangName === 'string' && next.sourceLangName.trim()) {
+      sourceLangName = next.sourceLangName.trim();
+    }
+    if (typeof next.translateContext === 'string' && next.translateContext.trim()) {
+      translateContext = next.translateContext.trim();
+    }
+    if (next.customVocabPreset !== undefined) {
+      customVocabPreset = normalizeVocabPreset(next.customVocabPreset);
+    }
+    systemPrompt = buildSystemPrompt({
+      sourceLangName,
+      targetLangName,
+      translateContext,
+      customVocabPreset
+    });
+    contextHistory.length = 0;
+  }
+
   return {
     provider,
     model: provider === 'gemini' ? geminiModel : openaiModel,
-    translate
+    translate,
+    translateDraft,
+    reconfigure,
+    getContextSize: () => contextHistory.length
   };
 }

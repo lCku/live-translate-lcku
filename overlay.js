@@ -1,4 +1,68 @@
 import http from 'node:http';
+import { normalizeVocabPreset, VALID_VOCAB_PRESETS } from './glossary.js';
+
+const MAX_CONFIG_BODY_BYTES = 4096;
+const BCP47_RE = /^[a-z]{2,3}(?:-[A-Z]{2})?$/;
+const SAFE_LABEL_RE = /^[\p{L}\p{N}\s.,()\-_/]{1,40}$/u;
+
+export function validateConfigPatch(rawBody) {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return { ok: false, error: 'Se esperaba un objeto JSON.' };
+  }
+
+  const patch = {};
+
+  if (rawBody.sourceLang !== undefined) {
+    const val = String(rawBody.sourceLang || '').trim();
+    if (!BCP47_RE.test(val)) {
+      return { ok: false, error: 'sourceLang inválido (usa formato BCP-47, ej: ko-KR).' };
+    }
+    patch.sourceLang = val;
+  }
+
+  if (rawBody.sourceLangName !== undefined) {
+    const val = String(rawBody.sourceLangName || '').replace(/\s+/g, ' ').trim();
+    if (!SAFE_LABEL_RE.test(val)) {
+      return { ok: false, error: 'sourceLangName inválido.' };
+    }
+    patch.sourceLangName = val;
+  }
+
+  if (rawBody.targetLangName !== undefined) {
+    const val = String(rawBody.targetLangName || '').replace(/\s+/g, ' ').trim();
+    if (!SAFE_LABEL_RE.test(val)) {
+      return { ok: false, error: 'targetLangName inválido.' };
+    }
+    patch.targetLangName = val;
+  }
+
+  if (rawBody.customVocabPreset !== undefined) {
+    const rawPreset = String(rawBody.customVocabPreset || '').trim().toLowerCase();
+    if (!VALID_VOCAB_PRESETS.has(rawPreset)) {
+      return { ok: false, error: 'customVocabPreset inválido (none | lostark | loaon).' };
+    }
+    patch.customVocabPreset = normalizeVocabPreset(rawPreset);
+  }
+
+  if (rawBody.liveDraft !== undefined) {
+    if (typeof rawBody.liveDraft !== 'boolean') {
+      return { ok: false, error: 'liveDraft debe ser boolean.' };
+    }
+    patch.liveDraft = rawBody.liveDraft;
+  }
+
+  if (Object.keys(patch).length === 0) {
+    return { ok: false, error: 'No se enviaron campos válidos para actualizar.' };
+  }
+
+  return { ok: true, patch };
+}
+
+function isLocalhostHostHeader(hostHeader) {
+  if (!hostHeader) return true;
+  const hostOnly = String(hostHeader).split(':')[0].toLowerCase();
+  return hostOnly === '127.0.0.1' || hostOnly === 'localhost';
+}
 
 const OVERLAY_HTML = `<!doctype html>
 <html lang="es">
@@ -52,7 +116,7 @@ const OVERLAY_HTML = `<!doctype html>
       align-items: center;
       gap: 6px;
       opacity: 1;
-      transition: opacity 600ms ease;
+      transition: opacity 450ms ease;
     }
     #captions.faded {
       opacity: 0;
@@ -62,9 +126,10 @@ const OVERLAY_HTML = `<!doctype html>
       background: transparent;
       padding: 2px 10px;
       text-align: center;
-      animation: fadeIn 180ms ease-out;
+      animation: fadeIn 140ms ease-out;
     }
-    body.has-box .line {
+    body.has-box .line,
+    body.has-box #draft:not(:empty) {
       background: rgba(8, 12, 22, 0.58);
       border-radius: 10px;
       padding: 8px 18px;
@@ -103,8 +168,22 @@ const OVERLAY_HTML = `<!doctype html>
          1px  1px 0 #000000,
          0px  2px 6px rgba(0, 0, 0, 0.85);
     }
+    #draft {
+      width: min(1080px, 94vw);
+      margin-top: 4px;
+      text-align: center;
+      opacity: 0.84;
+      font-style: italic;
+    }
+    #draft:empty {
+      display: none;
+    }
+    #draft .line-es {
+      color: rgba(226, 232, 240, 0.92);
+      font-weight: 700;
+    }
     @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(6px); }
+      from { opacity: 0; transform: translateY(5px); }
       to { opacity: 1; transform: translateY(0); }
     }
   </style>
@@ -113,6 +192,7 @@ const OVERLAY_HTML = `<!doctype html>
   <div id="stage">
     <div id="status">Conectando...</div>
     <div id="captions"></div>
+    <div id="draft"></div>
   </div>
   <script>
     (function () {
@@ -134,6 +214,7 @@ const OVERLAY_HTML = `<!doctype html>
       }
       const SILENCE_FADE_MS = 10000;
       const STATUS_HIDE_MS = 2500;
+      const MAX_CHARS_PER_CHUNK = 75;
 
       if (showBox) {
         document.body.classList.add('has-box');
@@ -141,6 +222,7 @@ const OVERLAY_HTML = `<!doctype html>
 
       const statusEl = document.getElementById('status');
       const captionsEl = document.getElementById('captions');
+      const draftEl = document.getElementById('draft');
 
       let statusHideTimer = null;
       let silenceTimer = null;
@@ -178,7 +260,7 @@ const OVERLAY_HTML = `<!doctype html>
         return parts;
       }
 
-      function splitIntoSubtitleChunks(text, maxChars = 145) {
+      function splitIntoSubtitleChunks(text, maxChars = MAX_CHARS_PER_CHUNK) {
         const cleaned = String(text || '').replace(/\\s+/g, ' ').trim();
         if (!cleaned) return [];
         if (cleaned.length <= maxChars) return [cleaned];
@@ -241,6 +323,34 @@ const OVERLAY_HTML = `<!doctype html>
         }
       }
 
+      function clearDraft() {
+        while (draftEl.firstChild) {
+          draftEl.removeChild(draftEl.firstChild);
+        }
+      }
+
+      function renderDraft(payload) {
+        const esText = String((payload && payload.es) || '').trim();
+        const koText = String((payload && payload.ko) || '').trim();
+        clearDraft();
+        if (!esText && !(showSource && koText)) return;
+
+        clearSilenceTimer();
+        if (esText) {
+          const esEl = document.createElement('div');
+          esEl.className = 'line-es';
+          esEl.textContent = esText;
+          draftEl.appendChild(esEl);
+        }
+        if (showSource && koText) {
+          const koEl = document.createElement('div');
+          koEl.className = 'line-ko';
+          koEl.textContent = koText;
+          draftEl.appendChild(koEl);
+        }
+        resetSilenceTimer();
+      }
+
       function clearSilenceTimer() {
         if (silenceTimer) {
           clearTimeout(silenceTimer);
@@ -254,6 +364,7 @@ const OVERLAY_HTML = `<!doctype html>
         if (!persistCaptions) {
           silenceTimer = setTimeout(function () {
             captionsEl.classList.add('faded');
+            clearDraft();
             silenceTimer = null;
           }, SILENCE_FADE_MS);
         }
@@ -292,9 +403,9 @@ const OVERLAY_HTML = `<!doctype html>
         clearSilenceTimer();
         renderSubtitle(chunk);
 
-        const displayMs = captionQueue.length >= 4
-          ? Math.min(2200, Math.max(1500, chunk.es.length * 20))
-          : Math.min(4600, Math.max(2400, chunk.es.length * 32));
+        const displayMs = captionQueue.length > 0
+          ? Math.min(1800, Math.max(1200, chunk.es.length * 22))
+          : Math.min(2600, Math.max(1500, chunk.es.length * 30));
 
         queueTimer = setTimeout(function () {
           queueTimer = null;
@@ -307,8 +418,17 @@ const OVERLAY_HTML = `<!doctype html>
       }
 
       function enqueueSubtitle(payload) {
-        const chunks = splitIntoSubtitleChunks(payload && payload.es);
+        const chunks = splitIntoSubtitleChunks(payload && payload.es, MAX_CHARS_PER_CHUNK);
         if (chunks.length === 0) return;
+
+        clearDraft();
+
+        // Cola ágil: al llegar una traducción nueva, limpia espera vieja y muestra inmediato
+        captionQueue.length = 0;
+        if (queueTimer) {
+          clearTimeout(queueTimer);
+          queueTimer = null;
+        }
 
         for (let i = 0; i < chunks.length; i += 1) {
           captionQueue.push({
@@ -317,8 +437,8 @@ const OVERLAY_HTML = `<!doctype html>
           });
         }
 
-        if (captionQueue.length > 8) {
-          captionQueue.splice(0, captionQueue.length - 5);
+        if (captionQueue.length > 2) {
+          captionQueue.splice(0, captionQueue.length - 2);
         }
 
         processQueue();
@@ -337,6 +457,12 @@ const OVERLAY_HTML = `<!doctype html>
           enqueueSubtitle(data);
         } catch (_) {}
       });
+      source.addEventListener('draft', function (event) {
+        try {
+          const data = JSON.parse(event.data);
+          renderDraft(data);
+        } catch (_) {}
+      });
       source.addEventListener('status', function (event) {
         try {
           const data = JSON.parse(event.data);
@@ -350,19 +476,103 @@ const OVERLAY_HTML = `<!doctype html>
 </body>
 </html>`;
 
-export function startOverlayServer({ host = '127.0.0.1', port = 3845 } = {}) {
+export function startOverlayServer({
+  host = '127.0.0.1',
+  port = 3845,
+  getConfig = null,
+  onConfigUpdate = null
+} = {}) {
   const safeHost = '127.0.0.1';
   const parsedPort = Number(port);
   const safePort = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 3845;
   const clients = new Set();
   let seq = 0;
+  let lastStatus = 'Iniciando...';
 
-  const server = http.createServer((req, res) => {
+  function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      let bytes = 0;
+      const chunks = [];
+      let tooLarge = false;
+
+      req.on('data', (chunk) => {
+        if (tooLarge) return;
+        bytes += chunk.length;
+        if (bytes > MAX_CONFIG_BODY_BYTES) {
+          tooLarge = true;
+          const err = new Error('Payload demasiado grande.');
+          err.statusCode = 413;
+          reject(err);
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      req.on('end', () => {
+        if (tooLarge) return;
+        try {
+          const raw = Buffer.concat(chunks).toString('utf8').trim();
+          resolve(raw ? JSON.parse(raw) : {});
+        } catch {
+          const err = new Error('JSON inválido.');
+          err.statusCode = 400;
+          reject(err);
+        }
+      });
+
+      req.on('error', reject);
+    });
+  }
+
+  function sendJson(res, statusCode, payload) {
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    res.end(JSON.stringify(payload));
+  }
+
+  const server = http.createServer(async (req, res) => {
     const reqPath = (req.url || '/').split('?')[0];
 
     if (reqPath === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: true, clients: clients.size }));
+      sendJson(res, 200, { ok: true, clients: clients.size });
+      return;
+    }
+
+    if (reqPath === '/config') {
+      if (!isLocalhostHostHeader(req.headers?.host)) {
+        sendJson(res, 403, { ok: false, error: 'Host no permitido.' });
+        return;
+      }
+
+      if (req.method === 'GET') {
+        const cfg = typeof getConfig === 'function' ? getConfig() : {};
+        sendJson(res, 200, { ok: true, config: { ...cfg, status: lastStatus } });
+        return;
+      }
+
+      if (req.method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const validated = validateConfigPatch(body);
+          if (!validated.ok) {
+            sendJson(res, 400, { ok: false, error: validated.error });
+            return;
+          }
+          const updated =
+            typeof onConfigUpdate === 'function'
+              ? await onConfigUpdate(validated.patch)
+              : validated.patch;
+          sendEvent('config', { ...updated, status: lastStatus });
+          sendJson(res, 200, { ok: true, config: { ...updated, status: lastStatus } });
+        } catch (err) {
+          sendJson(res, err?.statusCode || 400, { ok: false, error: err?.message || 'Error procesando configuración.' });
+        }
+        return;
+      }
+
+      sendJson(res, 405, { ok: false, error: 'Método no permitido.' });
       return;
     }
 
@@ -375,6 +585,9 @@ export function startOverlayServer({ host = '127.0.0.1', port = 3845 } = {}) {
       });
       res.write('retry: 2000\n\n');
       clients.add(res);
+      if (typeof getConfig === 'function') {
+        res.write(`event: config\ndata: ${JSON.stringify({ ...getConfig(), status: lastStatus })}\n\n`);
+      }
       req.on('close', () => {
         clients.delete(res);
       });
@@ -418,8 +631,17 @@ export function startOverlayServer({ host = '127.0.0.1', port = 3845 } = {}) {
     });
   }
 
+  function broadcastDraft({ ko, es }) {
+    sendEvent('draft', {
+      ko: String(ko || ''),
+      es: String(es || ''),
+      ts: Date.now()
+    });
+  }
+
   function broadcastStatus(text) {
-    sendEvent('status', { text: String(text || '') });
+    lastStatus = String(text || '');
+    sendEvent('status', { text: lastStatus });
   }
 
   return new Promise((resolve, reject) => {
@@ -431,6 +653,7 @@ export function startOverlayServer({ host = '127.0.0.1', port = 3845 } = {}) {
       resolve({
         url,
         broadcastSubtitle,
+        broadcastDraft,
         broadcastStatus,
         close: () =>
           new Promise((done) => {
